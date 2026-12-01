@@ -395,6 +395,15 @@
       if (isQuant && widgetType !== "bar") {
         out.scale = { zero: false };
       }
+      // A long nominal category label (e.g. a multi-word demographic
+      // category), rotated 90deg, can need more vertical space than the
+      // whole chart has -- with "fit" autosize inside a fixed-height grid
+      // cell, that collapses the plot area to zero and every bar vanishes
+      // with no console warning. Truncate instead of letting that happen.
+      if (!isQuant) {
+        out.axis = out.axis || {};
+        out.axis.labelLimit = 100;
+      }
       return out;
     }
 
