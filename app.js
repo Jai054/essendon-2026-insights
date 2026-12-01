@@ -1,6 +1,12 @@
 /* Static renderer for the Essendon 2026 Insights dashboard export.
  * Reads dashboard.json (trimmed Lakeview layout) + data/<dataset>.json snapshots,
  * and renders each page's widgets without any Databricks connection.
+ *
+ * Important ordering rule: every widget's shell element is appended to the
+ * document BEFORE its async content (Vega-Lite chart, Leaflet map) is built.
+ * Vega's "container" autosize and Leaflet's initial size measurement both read
+ * the container's layout box at build time; a detached node measures 0x0 and
+ * never redraws itself. Attach first, then fill.
  */
 (function () {
   "use strict";
@@ -31,8 +37,7 @@
     return objs;
   }
 
-  // Parses a Lakeview field expression into { col, agg, distinct }.
-  // agg is null for a plain passthrough field.
+  // Parses a Lakeview field expression into { col, agg, distinct } or { literal }.
   function parseFieldExpr(expr) {
     let m = expr.match(/^`([^`]+)`$/);
     if (m) return { col: m[1], agg: null };
@@ -73,7 +78,6 @@
   async function resolveQueryRows(query) {
     const raw = await getDatasetRows(query.datasetName);
     const fields = query.fields.map((f) => ({ name: f.name, ...parseFieldExpr(f.expression) }));
-
     const fieldValue = (f, r) => (f.literal !== undefined ? f.literal : r[f.col]);
 
     if (query.disaggregated) {
@@ -170,6 +174,14 @@
     console.error(err);
   }
 
+  async function safely(body, fn) {
+    try {
+      await fn();
+    } catch (err) {
+      showError(body, err);
+    }
+  }
+
   // ---------- formatting ----------
   function formatNumber(v) {
     if (v === null || v === undefined) return "";
@@ -181,174 +193,181 @@
     return !!(encodingEntry && encodingEntry.format && encodingEntry.format.type === "number-percent");
   }
 
-  // ---------- renderers ----------
-  function renderText(container, widget) {
-    const el = makeWidgetEl(container.position, "text-widget");
+  // Lakeview's number-percent format always treats the raw value as a 0-1
+  // fraction and multiplies by 100 for display (0.6026 -> "60.26%"). This is
+  // independent of whatever scale a given dataset's SQL happens to use
+  // upstream, so the scaling has to happen here, uniformly, rather than being
+  // guessed per-widget.
+  function scalePercent(v) {
+    return typeof v === "number" ? v * 100 : v;
+  }
+
+  // ---------- builders (synchronous shell + title) ----------
+  function buildText(widget, position) {
+    const el = makeWidgetEl(position, "text-widget");
     const md = document.createElement("div");
     md.className = "md";
     md.innerHTML = miniMarkdown(widget.textbox_spec || "");
     el.appendChild(md);
-    return el;
+    return { el, fill: null };
   }
 
-  async function renderCounter(container, widget) {
-    const el = makeWidgetEl(container.position);
+  function buildCounter(widget, position) {
+    const el = makeWidgetEl(position);
     addTitle(el, widget);
     const body = bodyEl(el);
-    try {
-      const q = widget.queries[0].query;
-      const rows = await resolveQueryRows(q);
-      const row = rows[0] || {};
-      const enc = widget.spec.encodings.value;
-      const target = widget.spec.encodings.target;
-      const v = rows.length ? row[enc.fieldName] : null;
-      const fmt = (x) => (isPercentField(enc) ? `${formatNumber(x)}%` : formatNumber(x));
+    const fill = () =>
+      safely(body, async () => {
+        const q = widget.queries[0].query;
+        const rows = await resolveQueryRows(q);
+        const row = rows[0] || {};
+        const enc = widget.spec.encodings.value;
+        const target = widget.spec.encodings.target;
+        const pct = isPercentField(enc);
+        const v = rows.length ? row[enc.fieldName] : null;
+        const fmt = (x) => (pct ? `${formatNumber(scalePercent(x))}%` : formatNumber(x));
 
-      const valDiv = document.createElement("div");
-      valDiv.className = "counter-value";
-      valDiv.textContent = fmt(v);
-      body.appendChild(valDiv);
+        const valDiv = document.createElement("div");
+        valDiv.className = "counter-value";
+        valDiv.textContent = fmt(v);
+        body.appendChild(valDiv);
 
-      if (!(widget.spec.frame || {}).showTitle) {
-        const label = document.createElement("div");
-        label.className = "counter-label";
-        label.textContent = enc.displayName || "";
-        body.appendChild(label);
-      }
-
-      if (target) {
-        const t = row[target.fieldName];
-        const compare = document.createElement("div");
-        compare.className = "counter-label";
-        let line = `${target.displayName || "Comparison"}: ${fmt(t)}`;
-        if (typeof v === "number" && typeof t === "number") {
-          const delta = v - t;
-          const sign = delta > 0 ? "+" : "";
-          line += `  (${sign}${formatNumber(delta)}${isPercentField(enc) ? "%" : ""} vs)`;
+        if (!(widget.spec.frame || {}).showTitle) {
+          const label = document.createElement("div");
+          label.className = "counter-label";
+          label.textContent = enc.displayName || "";
+          body.appendChild(label);
         }
-        compare.textContent = line;
-        body.appendChild(compare);
-      }
-    } catch (err) {
-      showError(body, err);
-    }
-    return el;
-  }
 
-  async function renderTable(container, widget) {
-    const el = makeWidgetEl(container.position);
-    addTitle(el, widget);
-    const body = bodyEl(el);
-    try {
-      const q = widget.queries[0].query;
-      const rows = await resolveQueryRows(q);
-      const cols = widget.spec.encodings.columns;
-      const table = document.createElement("table");
-      table.className = "dash-table";
-      const thead = document.createElement("thead");
-      const trh = document.createElement("tr");
-      cols.forEach((c) => {
-        const th = document.createElement("th");
-        th.textContent = c.displayName || c.fieldName;
-        if (cols.length <= 2) th.classList.add("wrap");
-        trh.appendChild(th);
-      });
-      thead.appendChild(trh);
-      table.appendChild(thead);
-      const tbody = document.createElement("tbody");
-      rows.forEach((r) => {
-        const tr = document.createElement("tr");
-        cols.forEach((c) => {
-          const td = document.createElement("td");
-          const v = r[c.fieldName];
-          td.textContent = typeof v === "number" ? formatNumber(v) : v === null ? "" : String(v);
-          if (cols.length <= 2) td.classList.add("wrap");
-          tr.appendChild(td);
-        });
-        tbody.appendChild(tr);
-      });
-      table.appendChild(tbody);
-      body.appendChild(table);
-    } catch (err) {
-      showError(body, err);
-    }
-    return el;
-  }
-
-  async function renderPivot(container, widget) {
-    const el = makeWidgetEl(container.position);
-    addTitle(el, widget);
-    const body = bodyEl(el);
-    try {
-      const q = widget.queries[0].query;
-      const rows = await resolveQueryRows(q);
-      const enc = widget.spec.encodings;
-      const rowFields = enc.rows.map((r) => r.fieldName);
-      const colFields = enc.columns.map((c) => c.fieldName);
-      const valueField = enc.cell.fields[0].fieldName;
-      const colorScale = enc.cell.fields[0].cellType === "color-scale";
-
-      const rowKeys = [];
-      const colKeys = [];
-      const matrix = new Map();
-      rows.forEach((r) => {
-        const rk = rowFields.map((f) => r[f]).join(" / ");
-        const ck = colFields.map((f) => r[f]).join(" / ");
-        if (!rowKeys.includes(rk)) rowKeys.push(rk);
-        if (!colKeys.includes(ck)) colKeys.push(ck);
-        matrix.set(rk + "\u0001" + ck, r[valueField]);
-      });
-      colKeys.sort();
-
-      let min = Infinity, max = -Infinity;
-      matrix.forEach((v) => {
-        if (typeof v === "number") {
-          if (v < min) min = v;
-          if (v > max) max = v;
-        }
-      });
-
-      const table = document.createElement("table");
-      table.className = "dash-table";
-      const thead = document.createElement("thead");
-      const trh = document.createElement("tr");
-      trh.appendChild(document.createElement("th"));
-      colKeys.forEach((ck) => {
-        const th = document.createElement("th");
-        th.textContent = ck;
-        trh.appendChild(th);
-      });
-      thead.appendChild(trh);
-      table.appendChild(thead);
-      const tbody = document.createElement("tbody");
-      rowKeys.forEach((rk) => {
-        const tr = document.createElement("tr");
-        const th = document.createElement("th");
-        th.textContent = rk;
-        th.style.textAlign = "left";
-        tr.appendChild(th);
-        colKeys.forEach((ck) => {
-          const td = document.createElement("td");
-          td.className = "pivot-cell";
-          const v = matrix.get(rk + "\u0001" + ck);
-          td.textContent = v === undefined || v === null ? "" : formatNumber(v);
-          if (colorScale && typeof v === "number" && max > min) {
-            const t = (v - min) / (max - min);
-            const r = Math.round(210 * (1 - t) + 211 * t);
-            const g = Math.round(230 * (1 - t) + 47 * t);
-            const b = Math.round(255 * (1 - t) + 47 * t);
-            td.style.background = `rgba(${r},${g},${b},0.35)`;
+        if (target) {
+          const t = row[target.fieldName];
+          const compare = document.createElement("div");
+          compare.className = "counter-label";
+          let line = `${target.displayName || "Comparison"}: ${fmt(t)}`;
+          if (typeof v === "number" && typeof t === "number") {
+            const delta = pct ? scalePercent(v) - scalePercent(t) : v - t;
+            const sign = delta > 0 ? "+" : "";
+            line += `  (${sign}${formatNumber(delta)}${pct ? "%" : ""} vs)`;
           }
-          tr.appendChild(td);
-        });
-        tbody.appendChild(tr);
+          compare.textContent = line;
+          body.appendChild(compare);
+        }
       });
-      table.appendChild(tbody);
-      body.appendChild(table);
-    } catch (err) {
-      showError(body, err);
-    }
-    return el;
+    return { el, fill };
+  }
+
+  function buildTable(widget, position) {
+    const el = makeWidgetEl(position);
+    addTitle(el, widget);
+    const body = bodyEl(el);
+    const fill = () =>
+      safely(body, async () => {
+        const q = widget.queries[0].query;
+        const rows = await resolveQueryRows(q);
+        const cols = widget.spec.encodings.columns;
+        const table = document.createElement("table");
+        table.className = "dash-table";
+        const thead = document.createElement("thead");
+        const trh = document.createElement("tr");
+        cols.forEach((c) => {
+          const th = document.createElement("th");
+          th.textContent = c.displayName || c.fieldName;
+          if (cols.length <= 2) th.classList.add("wrap");
+          trh.appendChild(th);
+        });
+        thead.appendChild(trh);
+        table.appendChild(thead);
+        const tbody = document.createElement("tbody");
+        rows.forEach((r) => {
+          const tr = document.createElement("tr");
+          cols.forEach((c) => {
+            const td = document.createElement("td");
+            const v = r[c.fieldName];
+            td.textContent = typeof v === "number" ? formatNumber(v) : v === null ? "" : String(v);
+            if (cols.length <= 2) td.classList.add("wrap");
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        body.appendChild(table);
+      });
+    return { el, fill };
+  }
+
+  function buildPivot(widget, position) {
+    const el = makeWidgetEl(position);
+    addTitle(el, widget);
+    const body = bodyEl(el);
+    const fill = () =>
+      safely(body, async () => {
+        const q = widget.queries[0].query;
+        const rows = await resolveQueryRows(q);
+        const enc = widget.spec.encodings;
+        const rowFields = enc.rows.map((r) => r.fieldName);
+        const colFields = enc.columns.map((c) => c.fieldName);
+        const valueField = enc.cell.fields[0].fieldName;
+        const colorScale = enc.cell.fields[0].cellType === "color-scale";
+
+        const rowKeys = [];
+        const colKeys = [];
+        const matrix = new Map();
+        rows.forEach((r) => {
+          const rk = rowFields.map((f) => r[f]).join(" / ");
+          const ck = colFields.map((f) => r[f]).join(" / ");
+          if (!rowKeys.includes(rk)) rowKeys.push(rk);
+          if (!colKeys.includes(ck)) colKeys.push(ck);
+          matrix.set(rk + "\u0001" + ck, r[valueField]);
+        });
+        colKeys.sort();
+
+        let min = Infinity, max = -Infinity;
+        matrix.forEach((v) => {
+          if (typeof v === "number") {
+            if (v < min) min = v;
+            if (v > max) max = v;
+          }
+        });
+
+        const table = document.createElement("table");
+        table.className = "dash-table";
+        const thead = document.createElement("thead");
+        const trh = document.createElement("tr");
+        trh.appendChild(document.createElement("th"));
+        colKeys.forEach((ck) => {
+          const th = document.createElement("th");
+          th.textContent = ck;
+          trh.appendChild(th);
+        });
+        thead.appendChild(trh);
+        table.appendChild(thead);
+        const tbody = document.createElement("tbody");
+        rowKeys.forEach((rk) => {
+          const tr = document.createElement("tr");
+          const th = document.createElement("th");
+          th.textContent = rk;
+          th.style.textAlign = "left";
+          tr.appendChild(th);
+          colKeys.forEach((ck) => {
+            const td = document.createElement("td");
+            td.className = "pivot-cell";
+            const v = matrix.get(rk + "\u0001" + ck);
+            td.textContent = v === undefined || v === null ? "" : formatNumber(v);
+            if (colorScale && typeof v === "number" && max > min) {
+              const t = (v - min) / (max - min);
+              const r = Math.round(210 * (1 - t) + 211 * t);
+              const g = Math.round(230 * (1 - t) + 47 * t);
+              const b = Math.round(255 * (1 - t) + 47 * t);
+              td.style.background = `rgba(${r},${g},${b},0.35)`;
+            }
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        body.appendChild(table);
+      });
+    return { el, fill };
   }
 
   function vizColor(i) {
@@ -359,13 +378,23 @@
     const mark = { bar: "bar", area: "area", scatter: "point", line: "line" }[widgetType] || "point";
     const encoding = {};
     const tooltip = [];
+    const percentFields = []; // field names that need x100 applied to the data
 
-    function axisField(e, typeHint) {
+    function axisField(e) {
       if (!e) return null;
-      const type = e.scale && e.scale.type === "quantitative" ? "quantitative" : typeHint || "nominal";
+      const isQuant = e.scale && e.scale.type === "quantitative";
+      const type = isQuant ? "quantitative" : "nominal";
       const out = { field: e.fieldName, type };
       if (e.axis && e.axis.title) out.title = e.axis.title;
-      if (isPercentField(e)) out.axis = { labelExpr: "datum.value + '%'" };
+      if (isPercentField(e)) {
+        out.axis = { labelExpr: "datum.value + '%'" };
+        percentFields.push(e.fieldName);
+      }
+      // Scatter/line/area plots auto-scale around the data's own range; only
+      // bars need a forced zero baseline for valid visual comparison.
+      if (isQuant && widgetType !== "bar") {
+        out.scale = { zero: false };
+      }
       return out;
     }
 
@@ -411,168 +440,91 @@
     if (!enc.color) markSpec.color = vizColor(0);
 
     const showLabels = mark === "bar" && enc.label && enc.label.show;
-    return { mark: markSpec, encoding, showLabels };
+    return { mark: markSpec, encoding, showLabels, percentFields };
   }
 
-  async function renderChart(container, widget, widgetType) {
-    const el = makeWidgetEl(container.position);
+  function buildChart(widget, position, widgetType) {
+    const el = makeWidgetEl(position);
     addTitle(el, widget);
     const body = bodyEl(el);
     const chartDiv = document.createElement("div");
     chartDiv.style.width = "100%";
     chartDiv.style.height = "100%";
     body.appendChild(chartDiv);
-    try {
-      const q = widget.queries[0].query;
-      const rows = await resolveQueryRows(q);
-      const sp = widget.spec;
-      const base = buildVLBaseSpec(widgetType, sp.encodings, sp.mark);
-      let inner;
-      if (base.showLabels) {
-        inner = {
-          layer: [
-            { mark: base.mark, encoding: base.encoding },
-            {
-              mark: { type: "text", dy: -8, fontSize: 9 },
-              encoding: { ...base.encoding, text: { field: sp.encodings.y.fieldName, type: "quantitative", format: ".1f" } },
-            },
-          ],
-        };
-      } else {
-        inner = { mark: base.mark, encoding: base.encoding };
-      }
+    const fill = () =>
+      safely(body, async () => {
+        const q = widget.queries[0].query;
+        let rows = await resolveQueryRows(q);
+        const sp = widget.spec;
+        const base = buildVLBaseSpec(widgetType, sp.encodings, sp.mark);
 
-      let spec = {
-        ...inner,
-        data: { values: rows },
-        width: "container",
-        height: "container",
-        config: { autosize: { type: "fit", contains: "padding" } },
-      };
-
-      if (sp.facet) {
-        spec = {
-          facet: { field: sp.facet.fieldName, type: "nominal", title: null },
-          columns: (sp.facet.layout && sp.facet.layout.column && sp.facet.layout.column.value) || 2,
-          spec: inner,
-          data: { values: rows },
-          config: { autosize: { type: "fit", contains: "padding" } },
-        };
-      }
-
-      await vegaEmbed(chartDiv, spec, { actions: false, renderer: "svg" });
-    } catch (err) {
-      showError(body, err);
-    }
-    return el;
-  }
-
-  async function renderCustomVega(container, widget) {
-    const el = makeWidgetEl(container.position);
-    addTitle(el, widget);
-    const body = bodyEl(el);
-    const chartDiv = document.createElement("div");
-    chartDiv.style.width = "100%";
-    chartDiv.style.height = "100%";
-    body.appendChild(chartDiv);
-    try {
-      const q = widget.queries[0].query;
-      const rows = await resolveQueryRows(q);
-      const spec = JSON.parse(widget.spec.jsonSpec.spec);
-      spec.datasets = spec.datasets || {};
-      spec.datasets[spec.data.name] = rows;
-      await vegaEmbed(chartDiv, spec, { actions: false, renderer: "svg" });
-    } catch (err) {
-      showError(body, err);
-    }
-    return el;
-  }
-
-  async function renderMap(container, widget) {
-    const el = makeWidgetEl(container.position);
-    addTitle(el, widget);
-    const body = bodyEl(el);
-    const mapDiv = document.createElement("div");
-    mapDiv.style.width = "100%";
-    mapDiv.style.height = "100%";
-    mapDiv.style.minHeight = "200px";
-    body.appendChild(mapDiv);
-    try {
-      const q = widget.queries[0].query;
-      const rows = await resolveQueryRows(q);
-      const enc = widget.spec.encodings;
-      const latF = enc.coordinates.latitude.fieldName;
-      const lonF = enc.coordinates.longitude.fieldName;
-      const sizeF = enc.size && enc.size.fieldName;
-      const colorF = enc.color && enc.color.fieldName;
-      const isQuantColor = enc.color && enc.color.scale && enc.color.scale.type === "quantitative";
-      const extra = enc.extra || [];
-
-      const sizes = sizeF ? rows.map((r) => r[sizeF]).filter((v) => typeof v === "number") : [];
-      const sMin = Math.min(...sizes, 0);
-      const sMax = Math.max(...sizes, 1);
-
-      let colorRange = null;
-      if (isQuantColor) {
-        const vals = rows.map((r) => r[colorF]).filter((v) => typeof v === "number");
-        colorRange = [Math.min(...vals), Math.max(...vals)];
-      }
-      const catMap = {};
-      if (enc.color && enc.color.scale && enc.color.scale.mappings) {
-        enc.color.scale.mappings.forEach((m) => (catMap[m.value] = m.color));
-      }
-
-      function colorFor(r) {
-        if (!colorF) return vizColor(0);
-        if (isQuantColor) {
-          const ramp = (enc.color.scale.colorRamp || {}).colors || {};
-          const start = ramp.start || "#1565C0";
-          const end = ramp.end || "#D32F2F";
-          const [lo, hi] = colorRange;
-          const t = hi > lo ? (r[colorF] - lo) / (hi - lo) : 0;
-          return lerpColor(start, end, t);
+        if (base.percentFields.length) {
+          rows = rows.map((r) => {
+            const o = { ...r };
+            base.percentFields.forEach((f) => (o[f] = scalePercent(o[f])));
+            return o;
+          });
         }
-        return catMap[r[colorF]] || vizColor(0);
-      }
 
-      const map = L.map(mapDiv, { scrollWheelZoom: false });
-      L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
-        attribution: '&copy; OpenStreetMap contributors &copy; CARTO',
-        maxZoom: 19,
-      }).addTo(map);
+        let inner;
+        if (base.showLabels) {
+          const yField = sp.encodings.y.fieldName;
+          inner = {
+            layer: [
+              { mark: base.mark, encoding: base.encoding },
+              {
+                mark: { type: "text", dy: -8, fontSize: 9 },
+                transform: [{ calculate: `format(datum['${yField}'], '.1f')${isPercentField(sp.encodings.y) ? " + '%'" : ""}`, as: "__label" }],
+                encoding: { ...base.encoding, text: { field: "__label", type: "nominal" } },
+              },
+            ],
+          };
+        } else {
+          inner = { mark: base.mark, encoding: base.encoding };
+        }
 
-      const pts = [];
-      rows.forEach((r) => {
-        const lat = r[latF], lon = r[lonF];
-        if (typeof lat !== "number" || typeof lon !== "number") return;
-        pts.push([lat, lon]);
-        const radius = sizeF && sMax > sMin ? 4 + 14 * Math.sqrt((r[sizeF] - sMin) / (sMax - sMin)) : 7;
-        const marker = L.circleMarker([lat, lon], {
-          radius,
-          color: colorFor(r),
-          fillColor: colorFor(r),
-          fillOpacity: 0.75,
-          weight: 1,
-        }).addTo(map);
-        const label = extra.map((ex) => `<strong>${ex.displayName || ex.fieldName}:</strong> ${r[ex.fieldName]}`).join("<br/>");
-        const colorLabel = colorF ? `<br/>${enc.color.displayName || colorF}: ${r[colorF]}` : "";
-        marker.bindPopup(label + colorLabel);
+        let spec;
+        if (sp.facet) {
+          // Vega-Lite's "container"/autosize-fit only applies to single and
+          // layered views, never to a faceted spec, so each facet cell needs
+          // an explicit pixel size or it silently falls back to a tiny default.
+          const cols = (sp.facet.layout && sp.facet.layout.column && sp.facet.layout.column.value) || 2;
+          inner.width = 260;
+          inner.height = 220;
+          spec = {
+            facet: { field: sp.facet.fieldName, type: "nominal", title: null },
+            columns: cols,
+            spec: inner,
+            data: { values: rows },
+            spacing: 24,
+          };
+        } else {
+          spec = { ...inner, data: { values: rows }, width: "container", height: "container", autosize: { type: "fit", contains: "padding" } };
+        }
+
+        await vegaEmbed(chartDiv, spec, { actions: false, renderer: "svg" });
       });
-      if (pts.length) map.fitBounds(pts, { padding: [16, 16] });
-      else map.setView([-37.75, 144.9], 13);
+    return { el, fill };
+  }
 
-      if (!isQuantColor && Object.keys(catMap).length) {
-        const legend = document.createElement("div");
-        legend.className = "map-legend";
-        legend.innerHTML = Object.entries(catMap)
-          .map(([k, c]) => `<div><span class="swatch" style="background:${c}"></span>${k}</div>`)
-          .join("");
-        body.appendChild(legend);
-      }
-    } catch (err) {
-      showError(body, err);
-    }
-    return el;
+  function buildCustomVega(widget, position) {
+    const el = makeWidgetEl(position);
+    addTitle(el, widget);
+    const body = bodyEl(el);
+    const chartDiv = document.createElement("div");
+    chartDiv.style.width = "100%";
+    chartDiv.style.height = "100%";
+    body.appendChild(chartDiv);
+    const fill = () =>
+      safely(body, async () => {
+        const q = widget.queries[0].query;
+        const rows = await resolveQueryRows(q);
+        const spec = JSON.parse(widget.spec.jsonSpec.spec);
+        spec.datasets = spec.datasets || {};
+        spec.datasets[spec.data.name] = rows;
+        await vegaEmbed(chartDiv, spec, { actions: false, renderer: "svg" });
+      });
+    return { el, fill };
   }
 
   function lerpColor(a, b, t) {
@@ -588,123 +540,215 @@
     return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
   }
 
-  async function renderSankey(container, widget) {
-    const el = makeWidgetEl(container.position);
+  function buildMap(widget, position) {
+    const el = makeWidgetEl(position);
     addTitle(el, widget);
     const body = bodyEl(el);
-    try {
-      const q = widget.queries[0].query;
-      const rows = await resolveQueryRows(q);
-      const enc = widget.spec.encodings;
-      const [s0, s1] = enc.stages;
-      const valueField = enc.value.fieldName;
+    const mapDiv = document.createElement("div");
+    mapDiv.style.width = "100%";
+    mapDiv.style.height = "100%";
+    mapDiv.style.minHeight = "200px";
+    body.appendChild(mapDiv);
+    const fill = () =>
+      safely(body, async () => {
+        const q = widget.queries[0].query;
+        const rows = await resolveQueryRows(q);
+        const enc = widget.spec.encodings;
+        const latF = enc.coordinates.latitude.fieldName;
+        const lonF = enc.coordinates.longitude.fieldName;
+        const sizeF = enc.size && enc.size.fieldName;
+        const colorF = enc.color && enc.color.fieldName;
+        const isQuantColor = enc.color && enc.color.scale && enc.color.scale.type === "quantitative";
+        const extra = enc.extra || [];
 
-      const nodeNames = [];
-      const nodeIndex = new Map();
-      function idx(stagePrefix, name) {
-        const key = stagePrefix + ":" + name;
-        if (!nodeIndex.has(key)) {
-          nodeIndex.set(key, nodeNames.length);
-          nodeNames.push(name);
+        const sizes = sizeF ? rows.map((r) => r[sizeF]).filter((v) => typeof v === "number") : [];
+        const sMin = Math.min(...sizes, 0);
+        const sMax = Math.max(...sizes, 1);
+
+        let colorRange = null;
+        if (isQuantColor) {
+          const vals = rows.map((r) => r[colorF]).filter((v) => typeof v === "number");
+          colorRange = [Math.min(...vals), Math.max(...vals)];
         }
-        return nodeIndex.get(key);
-      }
-      const links = rows
-        .filter((r) => typeof r[valueField] === "number" && r[valueField] > 0)
-        .map((r) => ({
-          source: idx("s0", r[s0.fieldName]),
-          target: idx("s1", r[s1.fieldName]),
-          value: r[valueField],
-        }));
+        const catMap = {};
+        if (enc.color && enc.color.scale && enc.color.scale.mappings) {
+          enc.color.scale.mappings.forEach((m) => (catMap[m.value] = m.color));
+        }
 
-      const width = body.clientWidth || 500;
-      const height = Math.max(body.clientHeight, 260);
-      const svg = d3.select(body).append("svg").attr("viewBox", `0 0 ${width} ${height}`).attr("width", "100%").attr("height", "100%");
+        function colorFor(r) {
+          if (!colorF) return vizColor(0);
+          if (isQuantColor) {
+            const ramp = (enc.color.scale.colorRamp || {}).colors || {};
+            const start = ramp.start || "#1565C0";
+            const end = ramp.end || "#D32F2F";
+            const [lo, hi] = colorRange;
+            const t = hi > lo ? (r[colorF] - lo) / (hi - lo) : 0;
+            return lerpColor(start, end, t);
+          }
+          return catMap[r[colorF]] || vizColor(0);
+        }
 
-      const sankeyGen = d3
-        .sankey()
-        .nodeId((d) => d.index)
-        .nodeWidth(14)
-        .nodePadding(12)
-        .extent([[1, 10], [width - 1, height - 10]]);
+        // mapDiv is already attached to the document by the time this runs
+        // (buildMap's el was appended to the page before fill() was called),
+        // so Leaflet measures a real, non-zero container size here.
+        const map = L.map(mapDiv, { scrollWheelZoom: false });
+        L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+          attribution: "&copy; OpenStreetMap contributors",
+          maxZoom: 19,
+        }).addTo(map);
 
-      const graph = sankeyGen({
-        nodes: nodeNames.map((n, i) => ({ index: i, name: n })),
-        links: links.map((l) => ({ ...l })),
+        const pts = [];
+        rows.forEach((r) => {
+          const lat = r[latF], lon = r[lonF];
+          if (typeof lat !== "number" || typeof lon !== "number") return;
+          pts.push([lat, lon]);
+          const radius = sizeF && sMax > sMin ? 4 + 14 * Math.sqrt((r[sizeF] - sMin) / (sMax - sMin)) : 7;
+          const marker = L.circleMarker([lat, lon], {
+            radius,
+            color: colorFor(r),
+            fillColor: colorFor(r),
+            fillOpacity: 0.75,
+            weight: 1,
+          }).addTo(map);
+          const label = extra.map((ex) => `<strong>${ex.displayName || ex.fieldName}:</strong> ${r[ex.fieldName]}`).join("<br/>");
+          const colorLabel = colorF ? `<br/>${enc.color.displayName || colorF}: ${r[colorF]}` : "";
+          marker.bindPopup(label + colorLabel);
+        });
+        if (pts.length) map.fitBounds(pts, { padding: [16, 16] });
+        else map.setView([-37.75, 144.9], 13);
+
+        // Defensive re-measure: harmless if the size was already correct, and
+        // cheap insurance against any residual layout shift (e.g. scrollbars).
+        requestAnimationFrame(() => map.invalidateSize());
+
+        if (!isQuantColor && Object.keys(catMap).length) {
+          const legend = document.createElement("div");
+          legend.className = "map-legend";
+          legend.innerHTML = Object.entries(catMap)
+            .map(([k, c]) => `<div><span class="swatch" style="background:${c}"></span>${k}</div>`)
+            .join("");
+          body.appendChild(legend);
+        }
       });
+    return { el, fill };
+  }
 
-      svg
-        .append("g")
-        .selectAll("rect")
-        .data(graph.nodes)
-        .join("rect")
-        .attr("x", (d) => d.x0)
-        .attr("y", (d) => d.y0)
-        .attr("width", (d) => d.x1 - d.x0)
-        .attr("height", (d) => d.y1 - d.y0)
-        .attr("fill", (d, i) => vizColor(i));
+  function buildSankey(widget, position) {
+    const el = makeWidgetEl(position);
+    addTitle(el, widget);
+    const body = bodyEl(el);
+    const fill = () =>
+      safely(body, async () => {
+        const q = widget.queries[0].query;
+        const rows = await resolveQueryRows(q);
+        const enc = widget.spec.encodings;
+        const [s0, s1] = enc.stages;
+        const valueField = enc.value.fieldName;
 
-      svg
-        .append("g")
-        .attr("fill", "none")
-        .selectAll("path")
-        .data(graph.links)
-        .join("path")
-        .attr("d", d3.sankeyLinkHorizontal())
-        .attr("stroke", "#999")
-        .attr("stroke-opacity", 0.35)
-        .attr("stroke-width", (d) => Math.max(1, d.width));
+        const nodeNames = [];
+        const nodeIndex = new Map();
+        function idx(stagePrefix, name) {
+          const key = stagePrefix + ":" + name;
+          if (!nodeIndex.has(key)) {
+            nodeIndex.set(key, nodeNames.length);
+            nodeNames.push(name);
+          }
+          return nodeIndex.get(key);
+        }
+        const links = rows
+          .filter((r) => typeof r[valueField] === "number" && r[valueField] > 0)
+          .map((r) => ({
+            source: idx("s0", r[s0.fieldName]),
+            target: idx("s1", r[s1.fieldName]),
+            value: r[valueField],
+          }));
 
-      svg
-        .append("g")
-        .style("font-size", "10px")
-        .selectAll("text")
-        .data(graph.nodes)
-        .join("text")
-        .attr("x", (d) => (d.x0 < width / 2 ? d.x1 + 6 : d.x0 - 6))
-        .attr("y", (d) => (d.y0 + d.y1) / 2)
-        .attr("dy", "0.35em")
-        .attr("text-anchor", (d) => (d.x0 < width / 2 ? "start" : "end"))
-        .attr("fill", "currentColor")
-        .text((d) => d.name);
-    } catch (err) {
-      showError(body, err);
-    }
-    return el;
+        // body is attached by now, so clientWidth/clientHeight reflect real layout.
+        const width = body.clientWidth || 500;
+        const height = Math.max(body.clientHeight, 260);
+        const svg = d3.select(body).append("svg").attr("viewBox", `0 0 ${width} ${height}`).attr("width", "100%").attr("height", "100%");
+
+        const sankeyGen = d3
+          .sankey()
+          .nodeId((d) => d.index)
+          .nodeWidth(14)
+          .nodePadding(12)
+          .extent([[1, 10], [width - 1, height - 10]]);
+
+        const graph = sankeyGen({
+          nodes: nodeNames.map((n, i) => ({ index: i, name: n })),
+          links: links.map((l) => ({ ...l })),
+        });
+
+        svg
+          .append("g")
+          .selectAll("rect")
+          .data(graph.nodes)
+          .join("rect")
+          .attr("x", (d) => d.x0)
+          .attr("y", (d) => d.y0)
+          .attr("width", (d) => d.x1 - d.x0)
+          .attr("height", (d) => d.y1 - d.y0)
+          .attr("fill", (d, i) => vizColor(i));
+
+        svg
+          .append("g")
+          .attr("fill", "none")
+          .selectAll("path")
+          .data(graph.links)
+          .join("path")
+          .attr("d", d3.sankeyLinkHorizontal())
+          .attr("stroke", "#999")
+          .attr("stroke-opacity", 0.35)
+          .attr("stroke-width", (d) => Math.max(1, d.width));
+
+        svg
+          .append("g")
+          .style("font-size", "10px")
+          .selectAll("text")
+          .data(graph.nodes)
+          .join("text")
+          .attr("x", (d) => (d.x0 < width / 2 ? d.x1 + 6 : d.x0 - 6))
+          .attr("y", (d) => (d.y0 + d.y1) / 2)
+          .attr("dy", "0.35em")
+          .attr("text-anchor", (d) => (d.x0 < width / 2 ? "start" : "end"))
+          .attr("fill", "currentColor")
+          .text((d) => d.name);
+      });
+    return { el, fill };
   }
 
   // ---------- dispatch ----------
-  async function renderWidgetLayout(layoutItem) {
+  function buildWidget(layoutItem) {
     const widget = layoutItem.widget;
     const position = layoutItem.position;
-    const container = { position };
-    if (widget.textbox_spec !== undefined) return renderText(container, widget);
+    if (widget.textbox_spec !== undefined) return buildText(widget, position);
 
     const type = widget.spec && widget.spec.widgetType;
     switch (type) {
       case "counter":
-        return renderCounter(container, widget);
+        return buildCounter(widget, position);
       case "table":
-        return renderTable(container, widget);
+        return buildTable(widget, position);
       case "pivot":
-        return renderPivot(container, widget);
+        return buildPivot(widget, position);
       case "bar":
       case "scatter":
       case "area":
       case "line":
-        return renderChart(container, widget, type);
+        return buildChart(widget, position, type);
       case "custom-vega-viz":
-        return renderCustomVega(container, widget);
+        return buildCustomVega(widget, position);
       case "symbol-map":
-        return renderMap(container, widget);
+        return buildMap(widget, position);
       case "sankey":
-        return renderSankey(container, widget);
+        return buildSankey(widget, position);
       default: {
         const el = makeWidgetEl(position);
         addTitle(el, widget);
         const body = bodyEl(el);
         showError(body, new Error(`unsupported widget type: ${type}`));
-        return el;
+        return { el, fill: null };
       }
     }
   }
@@ -750,7 +794,12 @@
       root.textContent = "Page not found.";
       return;
     }
-    const els = await Promise.all(page.layout.map((item) => renderWidgetLayout(item)));
-    els.forEach((el) => root.appendChild(el));
+    const fills = [];
+    for (const item of page.layout) {
+      const { el, fill } = buildWidget(item);
+      root.appendChild(el); // attach the shell first -- charts/maps measure this below
+      if (fill) fills.push(fill());
+    }
+    await Promise.allSettled(fills);
   };
 })();
