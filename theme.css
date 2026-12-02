@@ -249,3 +249,91 @@ table.dash-table td.wrap, table.dash-table th.wrap {
   width: 100%;
   border-radius: 4px;
 }
+
+/* Sortable table headers (opt-in filter box below) */
+table.dash-table th.sortable {
+  cursor: pointer;
+  user-select: none;
+}
+
+table.dash-table th.sortable:hover {
+  color: var(--selection-color);
+}
+
+table.dash-table th.sorted::after {
+  content: " \25B2";
+  font-size: 0.7em;
+  opacity: 0.7;
+}
+
+table.dash-table th.sorted.desc::after {
+  content: " \25BC";
+}
+
+.table-filter {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 6px;
+  padding: 4px 8px;
+  font: inherit;
+  font-size: 0.8rem;
+  background: var(--widget-bg);
+  color: var(--font-color);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  flex: 0 0 auto;
+}
+
+.table-filter:focus {
+  outline: 1px solid var(--selection-color);
+}
+
+/* Choropleth electorate polygons (buildMap's geo_query branch) */
+.leaflet-container path.district {
+  transition: fill-opacity 0.12s ease;
+}
+
+.leaflet-container path.district:hover {
+  fill-opacity: 0.85;
+}
+
+/* Quantitative colour-ramp legend for the choropleth map (categorical legend
+   reuses .map-legend/.swatch above) */
+.map-legend.ramp {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.map-legend .ramp-bar {
+  width: 90px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+/* Landing page electorate list (site/index.html) */
+.electorate-index {
+  list-style: none;
+  padding: 0;
+  margin: 10px 0 20px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.electorate-index li a {
+  display: inline-block;
+  color: var(--font-color);
+  text-decoration: none;
+  font-size: 0.85rem;
+  font-weight: 600;
+  padding: 5px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  opacity: 0.85;
+}
+
+.electorate-index li a:hover {
+  opacity: 1;
+  border-color: var(--selection-color);
+}

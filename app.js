@@ -265,32 +265,96 @@
         const q = widget.queries[0].query;
         const rows = await resolveQueryRows(q);
         const cols = widget.spec.encodings.columns;
+        const filterable = !!(widget.spec.frame && widget.spec.frame.filterable);
+
+        let filterText = "";
+        let sortCol = null; // fieldName, or null for the query's own row order
+        let sortDir = 1; // 1 = ascending, -1 = descending
+
+        function cellText(v) {
+          return typeof v === "number" ? formatNumber(v) : v === null ? "" : String(v);
+        }
+
+        function visibleRows() {
+          let out = rows;
+          if (filterable && filterText) {
+            const needle = filterText.toLowerCase();
+            out = out.filter((r) => cols.some((c) => cellText(r[c.fieldName]).toLowerCase().includes(needle)));
+          }
+          if (sortCol) {
+            out = out.slice().sort((a, b) => {
+              const av = a[sortCol], bv = b[sortCol];
+              if (av === null || av === undefined) return bv === null || bv === undefined ? 0 : 1;
+              if (bv === null || bv === undefined) return -1;
+              const bothNumeric = typeof av === "number" && typeof bv === "number";
+              const cmp = bothNumeric ? av - bv : String(av).localeCompare(String(bv));
+              return cmp * sortDir;
+            });
+          }
+          return out;
+        }
+
+        if (filterable) {
+          const filterInput = document.createElement("input");
+          filterInput.type = "search";
+          filterInput.className = "table-filter";
+          filterInput.placeholder = "Filter rows…";
+          let debounceTimer = null;
+          filterInput.addEventListener("input", () => {
+            clearTimeout(debounceTimer);
+            debounceTimer = setTimeout(() => {
+              filterText = filterInput.value;
+              renderBody();
+            }, 120);
+          });
+          body.appendChild(filterInput);
+        }
+
         const table = document.createElement("table");
         table.className = "dash-table";
         const thead = document.createElement("thead");
         const trh = document.createElement("tr");
+        const thByField = {};
         cols.forEach((c) => {
           const th = document.createElement("th");
           th.textContent = c.displayName || c.fieldName;
           if (cols.length <= 2) th.classList.add("wrap");
+          th.classList.add("sortable");
+          th.addEventListener("click", () => {
+            if (sortCol === c.fieldName) {
+              sortDir = -sortDir;
+            } else {
+              sortCol = c.fieldName;
+              sortDir = 1;
+            }
+            Object.values(thByField).forEach((el2) => el2.classList.remove("sorted", "desc"));
+            th.classList.add("sorted");
+            if (sortDir < 0) th.classList.add("desc");
+            renderBody();
+          });
+          thByField[c.fieldName] = th;
           trh.appendChild(th);
         });
         thead.appendChild(trh);
         table.appendChild(thead);
         const tbody = document.createElement("tbody");
-        rows.forEach((r) => {
-          const tr = document.createElement("tr");
-          cols.forEach((c) => {
-            const td = document.createElement("td");
-            const v = r[c.fieldName];
-            td.textContent = typeof v === "number" ? formatNumber(v) : v === null ? "" : String(v);
-            if (cols.length <= 2) td.classList.add("wrap");
-            tr.appendChild(td);
-          });
-          tbody.appendChild(tr);
-        });
         table.appendChild(tbody);
         body.appendChild(table);
+
+        function renderBody() {
+          tbody.innerHTML = "";
+          visibleRows().forEach((r) => {
+            const tr = document.createElement("tr");
+            cols.forEach((c) => {
+              const td = document.createElement("td");
+              td.textContent = cellText(r[c.fieldName]);
+              if (cols.length <= 2) td.classList.add("wrap");
+              tr.appendChild(td);
+            });
+            tbody.appendChild(tr);
+          });
+        }
+        renderBody();
       });
     return { el, fill };
   }
@@ -570,13 +634,25 @@
         const isQuantColor = enc.color && enc.color.scale && enc.color.scale.type === "quantitative";
         const extra = enc.extra || [];
 
+        // A second query named "geo_query" switches this widget from point
+        // markers to filled polygons: each of its rows carries a GeoJSON
+        // geometry string in `enc.geometry.fieldName`, the rest of its
+        // columns as properties. The live Lakeview dashboard has no such
+        // query and always gets the plain circle-marker map below (queries[0]
+        // alone); this static renderer prefers the richer polygon view when
+        // it's there, so the two stay visually consistent without the
+        // .lvdash.json itself needing an unsupported widget type.
+        const geoQ = (widget.queries || []).find((qy) => qy.name === "geo_query");
+        const geoRows = geoQ ? await resolveQueryRows(geoQ.query) : null;
+        const colorRows = geoRows || rows;
+
         const sizes = sizeF ? rows.map((r) => r[sizeF]).filter((v) => typeof v === "number") : [];
         const sMin = Math.min(...sizes, 0);
         const sMax = Math.max(...sizes, 1);
 
         let colorRange = null;
         if (isQuantColor) {
-          const vals = rows.map((r) => r[colorF]).filter((v) => typeof v === "number");
+          const vals = colorRows.map((r) => r[colorF]).filter((v) => typeof v === "number");
           colorRange = [Math.min(...vals), Math.max(...vals)];
         }
         const catMap = {};
@@ -606,25 +682,60 @@
           maxZoom: 19,
         }).addTo(map);
 
-        const pts = [];
-        rows.forEach((r) => {
-          const lat = r[latF], lon = r[lonF];
-          if (typeof lat !== "number" || typeof lon !== "number") return;
-          pts.push([lat, lon]);
-          const radius = sizeF && sMax > sMin ? 4 + 14 * Math.sqrt((r[sizeF] - sMin) / (sMax - sMin)) : 7;
-          const marker = L.circleMarker([lat, lon], {
-            radius,
-            color: colorFor(r),
-            fillColor: colorFor(r),
-            fillOpacity: 0.75,
-            weight: 1,
-          }).addTo(map);
-          const label = extra.map((ex) => `<strong>${ex.displayName || ex.fieldName}:</strong> ${r[ex.fieldName]}`).join("<br/>");
-          const colorLabel = colorF ? `<br/>${enc.color.displayName || colorF}: ${r[colorF]}` : "";
-          marker.bindPopup(label + colorLabel);
-        });
-        if (pts.length) map.fitBounds(pts, { padding: [16, 16] });
-        else map.setView([-37.75, 144.9], 13);
+        if (geoRows) {
+          const geomF = enc.geometry.fieldName;
+          const features = geoRows
+            .map((r) => {
+              let geometry;
+              try {
+                geometry = JSON.parse(r[geomF]);
+              } catch (err) {
+                return null;
+              }
+              return { type: "Feature", geometry, properties: r };
+            })
+            .filter(Boolean);
+          const layer = L.geoJSON(
+            { type: "FeatureCollection", features },
+            {
+              style: (f) => ({
+                className: "district",
+                fillColor: colorFor(f.properties),
+                fillOpacity: 0.65,
+                color: "#ffffff",
+                weight: 1,
+              }),
+              onEachFeature: (f, lyr) => {
+                const label = extra.map((ex) => `<strong>${ex.displayName || ex.fieldName}:</strong> ${f.properties[ex.fieldName]}`).join("<br/>");
+                const colorLabel = colorF ? `<br/>${enc.color.displayName || colorF}: ${f.properties[colorF]}` : "";
+                lyr.bindPopup(label + colorLabel);
+              },
+            }
+          ).addTo(map);
+          const bounds = layer.getBounds();
+          if (bounds.isValid()) map.fitBounds(bounds, { padding: [16, 16] });
+          else map.setView([-37.75, 144.9], 9);
+        } else {
+          const pts = [];
+          rows.forEach((r) => {
+            const lat = r[latF], lon = r[lonF];
+            if (typeof lat !== "number" || typeof lon !== "number") return;
+            pts.push([lat, lon]);
+            const radius = sizeF && sMax > sMin ? 4 + 14 * Math.sqrt((r[sizeF] - sMin) / (sMax - sMin)) : 7;
+            const marker = L.circleMarker([lat, lon], {
+              radius,
+              color: colorFor(r),
+              fillColor: colorFor(r),
+              fillOpacity: 0.75,
+              weight: 1,
+            }).addTo(map);
+            const label = extra.map((ex) => `<strong>${ex.displayName || ex.fieldName}:</strong> ${r[ex.fieldName]}`).join("<br/>");
+            const colorLabel = colorF ? `<br/>${enc.color.displayName || colorF}: ${r[colorF]}` : "";
+            marker.bindPopup(label + colorLabel);
+          });
+          if (pts.length) map.fitBounds(pts, { padding: [16, 16] });
+          else map.setView([-37.75, 144.9], 13);
+        }
 
         // Defensive re-measure: harmless if the size was already correct, and
         // cheap insurance against any residual layout shift (e.g. scrollbars).
@@ -636,6 +747,25 @@
           legend.innerHTML = Object.entries(catMap)
             .map(([k, c]) => `<div><span class="swatch" style="background:${c}"></span>${k}</div>`)
             .join("");
+          body.appendChild(legend);
+        } else if (isQuantColor && colorRange) {
+          // Previously nothing rendered here at all for a quantitative-colour
+          // map — this gradient legend is new, not specific to the choropleth.
+          const ramp = (enc.color.scale.colorRamp || {}).colors || {};
+          const start = ramp.start || "#1565C0";
+          const end = ramp.end || "#D32F2F";
+          const legend = document.createElement("div");
+          legend.className = "map-legend ramp";
+          const lowLabel = document.createElement("span");
+          lowLabel.textContent = formatNumber(colorRange[0]);
+          const bar = document.createElement("div");
+          bar.className = "ramp-bar";
+          bar.style.background = `linear-gradient(to right, ${start}, ${end})`;
+          const highLabel = document.createElement("span");
+          highLabel.textContent = formatNumber(colorRange[1]);
+          legend.appendChild(lowLabel);
+          legend.appendChild(bar);
+          legend.appendChild(highLabel);
           body.appendChild(legend);
         }
       });
