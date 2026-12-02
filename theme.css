@@ -53,6 +53,31 @@ html, body {
   margin-top: 2px;
 }
 
+.electorate-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.electorate-nav a {
+  color: var(--font-color);
+  text-decoration: none;
+  font-size: 0.8rem;
+  font-weight: 600;
+  padding: 3px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  opacity: 0.75;
+}
+
+.electorate-nav a.active {
+  background: var(--selection-color);
+  border-color: var(--selection-color);
+  color: #fff;
+  opacity: 1;
+}
+
 .page-nav {
   display: flex;
   flex-wrap: wrap;
