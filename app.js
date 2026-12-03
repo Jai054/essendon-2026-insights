@@ -646,6 +646,16 @@
         const geoRows = geoQ ? await resolveQueryRows(geoQ.query) : null;
         const colorRows = geoRows || rows;
 
+        // A third, optional query named "boundary_query" overlays an
+        // unfilled polygon outline on top of whatever this widget already
+        // draws (markers, or geo_query's filled choropleth) -- e.g. a booth
+        // map's own electorate boundary. Unlike geo_query it never replaces
+        // the main content and never gets a popup; it's purely a reference
+        // line. Same "named query the static renderer alone understands"
+        // mechanism, so the live Lakeview dashboard is unaffected.
+        const boundaryQ = (widget.queries || []).find((qy) => qy.name === "boundary_query");
+        const boundaryRows = boundaryQ ? await resolveQueryRows(boundaryQ.query) : null;
+
         const sizes = sizeF ? rows.map((r) => r[sizeF]).filter((v) => typeof v === "number") : [];
         const sMin = Math.min(...sizes, 0);
         const sMax = Math.max(...sizes, 1);
@@ -660,9 +670,12 @@
           enc.color.scale.mappings.forEach((m) => (catMap[m.value] = m.color));
         }
 
+        const NO_DATA_COLOR = "#9AA1A8"; // neutral grey for a quantitative colour field with no value (e.g. a booth with no prior-year comparison)
+
         function colorFor(r) {
           if (!colorF) return vizColor(0);
           if (isQuantColor) {
+            if (typeof r[colorF] !== "number") return NO_DATA_COLOR;
             const ramp = (enc.color.scale.colorRamp || {}).colors || {};
             const start = ramp.start || "#1565C0";
             const end = ramp.end || "#D32F2F";
@@ -673,6 +686,29 @@
           return catMap[r[colorF]] || vizColor(0);
         }
 
+        // Builds popup HTML from the widget's `extra` fields plus the colour
+        // field itself, skipping any that are null/blank for this row rather
+        // than printing "Label: null". `characteristic_points` (a short,
+        // booth-relevant census fact or two, e.g. "45% hold a bachelor
+        // degree or higher") renders as a plain descriptive line rather than
+        // a "Label: value" pair, since it already reads as a sentence.
+        function popupHtml(props) {
+          const lines = [];
+          extra.forEach((ex) => {
+            const v = props[ex.fieldName];
+            if (v === null || v === undefined || v === "") return;
+            if (ex.fieldName === "characteristic_points") {
+              lines.push(`<em>${v}</em>`);
+            } else {
+              lines.push(`<strong>${ex.displayName || ex.fieldName}:</strong> ${v}`);
+            }
+          });
+          if (colorF && props[colorF] !== null && props[colorF] !== undefined && props[colorF] !== "") {
+            lines.push(`${enc.color.displayName || colorF}: ${props[colorF]}`);
+          }
+          return lines.join("<br/>");
+        }
+
         // mapDiv is already attached to the document by the time this runs
         // (buildMap's el was appended to the page before fill() was called),
         // so Leaflet measures a real, non-zero container size here.
@@ -681,6 +717,12 @@
           attribution: "&copy; OpenStreetMap contributors",
           maxZoom: 19,
         }).addTo(map);
+
+        let bounds = null;
+        const extendBounds = (b) => {
+          if (!b || !b.isValid()) return;
+          bounds = bounds ? bounds.extend(b) : L.latLngBounds(b.getSouthWest(), b.getNorthEast());
+        };
 
         if (geoRows) {
           const geomF = enc.geometry.fieldName;
@@ -705,16 +747,10 @@
                 color: "#ffffff",
                 weight: 1,
               }),
-              onEachFeature: (f, lyr) => {
-                const label = extra.map((ex) => `<strong>${ex.displayName || ex.fieldName}:</strong> ${f.properties[ex.fieldName]}`).join("<br/>");
-                const colorLabel = colorF ? `<br/>${enc.color.displayName || colorF}: ${f.properties[colorF]}` : "";
-                lyr.bindPopup(label + colorLabel);
-              },
+              onEachFeature: (f, lyr) => lyr.bindPopup(popupHtml(f.properties)),
             }
           ).addTo(map);
-          const bounds = layer.getBounds();
-          if (bounds.isValid()) map.fitBounds(bounds, { padding: [16, 16] });
-          else map.setView([-37.75, 144.9], 9);
+          extendBounds(layer.getBounds());
         } else {
           const pts = [];
           rows.forEach((r) => {
@@ -729,13 +765,33 @@
               fillOpacity: 0.75,
               weight: 1,
             }).addTo(map);
-            const label = extra.map((ex) => `<strong>${ex.displayName || ex.fieldName}:</strong> ${r[ex.fieldName]}`).join("<br/>");
-            const colorLabel = colorF ? `<br/>${enc.color.displayName || colorF}: ${r[colorF]}` : "";
-            marker.bindPopup(label + colorLabel);
+            marker.bindPopup(popupHtml(r));
           });
-          if (pts.length) map.fitBounds(pts, { padding: [16, 16] });
-          else map.setView([-37.75, 144.9], 13);
+          if (pts.length) extendBounds(L.latLngBounds(pts));
         }
+
+        if (boundaryRows) {
+          const geomF = (enc.geometry && enc.geometry.fieldName) || "geojson";
+          const features = boundaryRows
+            .map((r) => {
+              let geometry;
+              try {
+                geometry = JSON.parse(r[geomF]);
+              } catch (err) {
+                return null;
+              }
+              return { type: "Feature", geometry, properties: r };
+            })
+            .filter(Boolean);
+          const boundaryLayer = L.geoJSON(
+            { type: "FeatureCollection", features },
+            { style: { fill: false, color: "#111111", weight: 2, opacity: 0.85 } }
+          ).addTo(map);
+          extendBounds(boundaryLayer.getBounds());
+        }
+
+        if (bounds) map.fitBounds(bounds, { padding: [16, 16] });
+        else map.setView([-37.75, 144.9], geoRows ? 9 : 13);
 
         // Defensive re-measure: harmless if the size was already correct, and
         // cheap insurance against any residual layout shift (e.g. scrollbars).
@@ -766,6 +822,12 @@
           legend.appendChild(lowLabel);
           legend.appendChild(bar);
           legend.appendChild(highLabel);
+          if (colorRows.some((r) => typeof r[colorF] !== "number")) {
+            const noData = document.createElement("span");
+            noData.innerHTML = `<span class="swatch" style="background:${NO_DATA_COLOR}"></span>no comparison`;
+            noData.style.marginLeft = "8px";
+            legend.appendChild(noData);
+          }
           body.appendChild(legend);
         }
       });
